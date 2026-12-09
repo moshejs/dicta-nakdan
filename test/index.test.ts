@@ -219,3 +219,127 @@ describe("rebuilding text from real Dicta responses", () => {
     expect(r.words[0]!.vocalized).toBe("קקק");
   });
 });
+
+describe("morphology and qamatz qatan", () => {
+  it("sends addmorph/keepqq off by default and on when asked", async () => {
+    const f = mockFetch(RAW);
+    await nakdan("שלום", { fetch: f });
+    await nakdan("שלום", { fetch: f, morphology: true, keepQamatzQatan: true });
+    const bodies = (f as ReturnType<typeof vi.fn>).mock.calls.map((c) => JSON.parse((c[1] as RequestInit).body as string));
+    expect(bodies[0]).toMatchObject({ addmorph: false, keepqq: false });
+    expect(bodies[1]).toMatchObject({ addmorph: true, keepqq: true });
+  });
+
+  // Live addmorph response captured 2026-12-08 from the pinned endpoint (options trimmed).
+  it("returns the analyses behind each option", async () => {
+    const raw = [
+      {
+        word: "הילד",
+        sep: false,
+        options: [
+          ["הַ|יֶּלֶד", [["1093009412", "יֶלֶד", false], ["1093009412", "יֶלֶד", false]]],
+          ["הֲ|יֶלֶד", [["1093009424", "יֶלֶד", false], ["2166751248", "יֶלֶד", false]]],
+          ["הֲ|יָלַד", [["2251808825999376", "ילד", false]]],
+        ],
+        fconfident: false,
+      },
+      { word: " ", sep: true, options: [] },
+    ];
+    const r = await nakdan("הילד ", { fetch: mockFetch(raw), morphology: true });
+    const w = r.words[0]!;
+    expect(r.text).toBe("הַיֶּלֶד ");
+    expect(w.options).toEqual(["הַיֶּלֶד", "הֲיֶלֶד", "הֲיָלַד"]);
+    expect(w.analyses).toEqual([
+      [{ lemma: "יֶלֶד", morph: "1093009412" }], // duplicate reading collapsed
+      [{ lemma: "יֶלֶד", morph: "1093009424" }, { lemma: "יֶלֶד", morph: "2166751248" }],
+      [{ lemma: "ילד", morph: "2251808825999376" }],
+    ]);
+    expect(r.words[1]!.analyses).toEqual([]);
+  });
+
+  it("leaves analyses empty without morphology", async () => {
+    const r = await nakdan("שלום עולם.", { fetch: mockFetch(RAW) });
+    expect(r.words.every((w) => w.analyses.length === 0)).toBe(true);
+  });
+});
+
+describe("chunking", () => {
+  /** Echoes each request back as one unpointed word per run of Hebrew letters. */
+  function echoFetch() {
+    const sent: string[] = [];
+    const f = vi.fn(async (_url: string, init: RequestInit) => {
+      const data: string = JSON.parse(init.body as string).data;
+      sent.push(data);
+      const body = (data.match(/[\u05D0-\u05EA]+|[^\u05D0-\u05EA]+/g) ?? []).map((t) =>
+        /[\u05D0-\u05EA]/.test(t) ? { word: t, sep: false, options: [t + "\u05B8"] } : { word: t, sep: true, options: [] },
+      );
+      return { ok: true, status: 200, json: async () => body };
+    }) as unknown as typeof fetch;
+    return { f, sent };
+  }
+
+  it("sends short text in a single request", async () => {
+    const { f, sent } = echoFetch();
+    await nakdan("שלום עולם. ".repeat(100), { fetch: f });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("splits long text at sentence ends and rebuilds it exactly", async () => {
+    const input = "שלום עולם. מה שלומך היום? טוב מאוד!\nשורה חדשה כאן. ".repeat(30);
+    const { f, sent } = echoFetch();
+    const r = await nakdan(input, { fetch: f, chunkSize: 120 });
+    expect(sent.length).toBeGreaterThan(1);
+    expect(sent.join("")).toBe(input);
+    expect(sent.every((c) => c.length <= 120)).toBe(true);
+    expect(sent.slice(0, -1).every((c) => /[.!?]\s+$/.test(c))).toBe(true);
+    expect(r.words.map((w) => w.word).join("")).toBe(input);
+    expect(r.text.replace(/\u05B8/g, "")).toBe(input);
+  });
+
+  it("never splits inside a word when there is whitespace to use", async () => {
+    const input = "אבגדהוז חטיכלמנ סעפצקרשת ".repeat(50);
+    const { f, sent } = echoFetch();
+    await nakdan(input, { fetch: f, chunkSize: 37 });
+    expect(sent.join("")).toBe(input);
+    expect(sent.slice(0, -1).every((c) => c.endsWith(" "))).toBe(true);
+  });
+
+  it("hard-cuts an unbroken run without splitting a letter from its marks", async () => {
+    const input = "שָׁ".repeat(40); // 3 code units per pointed letter
+    const { f, sent } = echoFetch();
+    const r = await nakdan(input, { fetch: f, chunkSize: 10 });
+    expect(sent.join("")).toBe(input);
+    expect(sent.every((c) => c.length <= 10 && /^\u05E9/.test(c))).toBe(true);
+    expect(r.words.map((w) => w.word).join("")).toBe(input);
+  });
+
+  it("skips the network for pieces with no Hebrew", async () => {
+    const input = "שלום. " + "hello world. ".repeat(20) + "עולם.";
+    const { f, sent } = echoFetch();
+    const r = await nakdan(input, { fetch: f, chunkSize: 40 });
+    expect(sent.every((c) => /[\u05D0-\u05EA]/.test(c))).toBe(true);
+    expect(sent.length).toBeLessThan(Math.ceil(input.length / 40));
+    expect(r.words.map((w) => w.word).join("")).toBe(input);
+  });
+
+  it("chunkSize: Infinity sends one request; a bad chunkSize throws", async () => {
+    const { f, sent } = echoFetch();
+    await nakdan("שלום עולם. ".repeat(2000), { fetch: f, chunkSize: Infinity });
+    expect(sent).toHaveLength(1);
+    await expect(nakdan("שלום", { fetch: f, chunkSize: 0 })).rejects.toThrow(/chunkSize/);
+    await expect(nakdan("שלום", { fetch: f, chunkSize: NaN })).rejects.toThrow(/chunkSize/);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("stops at the first failing piece and honors abort between pieces", async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    const f = vi.fn(async () => {
+      calls++;
+      ac.abort();
+      return { ok: true, status: 200, json: async () => [{ word: "שלום ", sep: false, options: ["x"] }] };
+    }) as unknown as typeof fetch;
+    await expect(nakdan("שלום ".repeat(10), { fetch: f, chunkSize: 5, signal: ac.signal })).rejects.toThrow(/aborted/);
+    expect(calls).toBe(1);
+  });
+});

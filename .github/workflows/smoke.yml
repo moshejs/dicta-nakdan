@@ -1,0 +1,25 @@
+name: Live smoke test
+
+# Calls the real Dicta API once a week. Dicta's endpoint is version-numbered
+# and has no published contract, so this is how we find out it moved or
+# changed shape. A failure emails the repository owner.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run smoke
