@@ -22,12 +22,44 @@ r.words[0].options;            // the vocalizations Dicta considered, best first
 r.words[0].confident;          // whether Dicta was sure
 ```
 
+Long texts are split into several requests for you, and `{ morphology: true }` adds lemmas and morphology codes.
+
 ## API
 
 - **`vocalize(text, opts?)`** → the pointed string (the common case).
-- **`nakdan(text, opts?)`** → `{ text, words }`, where each word is `{ word, vocalized, isSeparator, options, confident }`. Separators (spaces, punctuation, and also digits and Latin text) are kept in order, and `word` is the token exactly as it appears in your input, so `words.map(w => w.word).join("")` gives back the input.
+- **`nakdan(text, opts?)`** → `{ text, words }`, where each word is `{ word, vocalized, isSeparator, options, confident, analyses }`. Separators (spaces, punctuation, and also digits and Latin text) are kept in order, and `word` is the token exactly as it appears in your input, so `words.map(w => w.word).join("")` gives back the input.
 
-**`opts`**: `genre` (`"modern"` default, `"rabbinic"`, or `"poetry"`), `fetch` (inject for tests/proxies), `endpoint` (override the pinned API URL), `timeoutMs` (default 30000, covering the whole response), `signal` (an `AbortSignal` to cancel). Empty or non-Hebrew input, an unknown genre, HTTP failures (with Dicta's error message when it sends one), timeouts, aborts, and unexpected responses all throw `NakdanError`.
+**`opts`**:
+
+| Option | Default | What it does |
+|---|---|---|
+| `genre` | `"modern"` | `"modern"`, `"rabbinic"`, or `"poetry"`. |
+| `morphology` | `false` | Also return Dicta's morphological analyses for every option (see below). |
+| `keepQamatzQatan` | `false` | Mark qamatz qatan with its own code point (U+05C7): כׇּל instead of כָּל. |
+| `chunkSize` | `10000` | Longest text sent in one request, in UTF-16 units. Longer text is split and sent one request at a time. `Infinity` turns splitting off. |
+| `timeoutMs` | `30000` | Timeout per request, covering the whole response. |
+| `signal` | none | An `AbortSignal` to cancel. |
+| `fetch` | global `fetch` | Inject for tests or proxies. |
+| `endpoint` | pinned URL | Override the API URL. |
+
+Empty or non-Hebrew input, an unknown genre, HTTP failures (with Dicta's error message when it sends one), timeouts, aborts, and unexpected responses all throw `NakdanError`.
+
+### Morphology
+
+```ts
+const r = await nakdan("הילד הלך", { morphology: true });
+r.words[0].options[0];   // "הַיֶּלֶד"
+r.words[0].analyses[0];  // [{ lemma: "יֶלֶד", morph: "1093009412" }]
+```
+
+`analyses[i]` lists the readings behind `options[i]`. `lemma` is the dictionary form (pointed for nouns, a bare root for verbs). `morph` is Dicta's morphology code, a decimal bitmask covering part of speech, gender, number, tense and prefixes. Dicta doesn't publish the bit layout, so the code is passed through unchanged. Responses are several times larger with morphology on.
+
+### Long texts
+
+Text over `chunkSize` is split at a line break or sentence end where it can, otherwise at a space, and never inside a word unless a single unbroken run is longer than `chunkSize`. The pieces are sent one after another (not in parallel, to go easy on Dicta), and the results are joined, so `words` still rebuilds your input. Two things to know:
+
+- Dicta uses context, so a word next to a split can come back pointed differently than it would in one request. Splitting at sentence ends keeps this rare.
+- If one request fails, the whole call throws; there are no partial results or retries.
 
 ### What comes back
 
@@ -35,9 +67,8 @@ r.words[0].confident;          // whether Dicta was sure
 - Dicta marks prefix boundaries in its options with `|` (בְּ|בֵית). They're removed from `vocalized`, `options` and `text`.
 - Words in the pointed text follow pointing conventions and can lose a mater lectionis: בבוקר comes back as בַּבֹּקֶר.
 - Input that already has niqqud gets Dicta's own vocalization in place of it.
-- There's no chunking. The endpoint handled 15,000 characters in about 10 seconds in testing; raise `timeoutMs` for very long texts.
 
-The mocked test suite runs offline against a captured real response; `npm run smoke` calls the live API.
+The mocked test suite runs offline against captured real responses and runs on every push. `npm run smoke` calls the live API, and a weekly GitHub Actions job runs it to catch changes on Dicta's side.
 
 ## A note on the upstream service
 

@@ -21,8 +21,30 @@ export interface NakdanOptions {
   endpoint?: string;
   /** Text genre. Default "modern". */
   genre?: Genre;
-  /** Request timeout in milliseconds, covering the response body too. Default 30000. */
+  /**
+   * Request timeout in milliseconds, covering the response body too. Default
+   * 30000. Text longer than `chunkSize` is sent as several requests, and the
+   * timeout applies to each one.
+   */
   timeoutMs?: number;
+  /**
+   * Also return Dicta's morphological analyses (lemma + morphology code) for
+   * every vocalization option, in `NakdanWord.analyses`. Default false; the
+   * response is several times larger with it on.
+   */
+  morphology?: boolean;
+  /**
+   * Mark qamatz qatan with its own code point (U+05C7, כׇּל) instead of the
+   * plain qamatz (U+05B8, כָּל). Default false.
+   */
+  keepQamatzQatan?: boolean;
+  /**
+   * Longest text, in UTF-16 code units, sent in one request. Longer text is
+   * split at line breaks, sentence ends or spaces (never inside a word) and
+   * sent one request at a time. Default 10000; pass `Infinity` to always send
+   * a single request.
+   */
+  chunkSize?: number;
   /** Abort the request early (e.g. when the user navigates away). */
   signal?: AbortSignal;
 }
@@ -43,6 +65,23 @@ export interface NakdanWord {
   options: string[];
   /** Dicta's confidence in the chosen vocalization (word tokens only). */
   confident: boolean;
+  /**
+   * With `morphology: true`: the analyses behind each option, so
+   * `analyses[i]` belongs to `options[i]`. Empty otherwise.
+   */
+  analyses: NakdanAnalysis[][];
+}
+
+/** One morphological reading of a vocalization (returned with `morphology: true`). */
+export interface NakdanAnalysis {
+  /** The lemma (dictionary form) — pointed for nouns, a bare root for verbs. */
+  lemma: string;
+  /**
+   * Dicta's morphology code: a decimal bitmask string encoding part of speech,
+   * gender, number, person, tense, prefixes and so on. Dicta doesn't publish
+   * the bit layout, so it's passed through as-is.
+   */
+  morph: string;
 }
 
 export interface NakdanResult {
@@ -71,9 +110,12 @@ const GENRES: readonly Genre[] = ["modern", "rabbinic", "poetry"];
 interface RawWord {
   word: string;
   sep?: boolean;
+  // strings, or with addmorph: [vocalized, [[morphCode, lemma, flag], ...]]
   options?: unknown[];
   fconfident?: boolean;
 }
+
+const DEFAULT_CHUNK_SIZE = 10_000;
 
 // Dicta marks prefix boundaries inside options with "|" (בְּ|בֵית, הַ|סֵּפֶר).
 const PREFIX_MARK_RE = /\|/g;
@@ -130,14 +172,33 @@ function restoreQuotes(vocalized: string, original: string): string {
   return i === quotes.length ? out : vocalized;
 }
 
-function normalize(raw: RawWord[], input: string): NakdanResult {
+/** One raw option: a plain string, or [vocalized, analyses] when morphology was requested. */
+function parseOption(o: unknown): { vocalized: string; analyses: NakdanAnalysis[] } | null {
+  if (typeof o === "string") return { vocalized: o, analyses: [] };
+  if (!Array.isArray(o) || typeof o[0] !== "string") return null;
+  const analyses: NakdanAnalysis[] = [];
+  const seen = new Set<string>();
+  for (const a of Array.isArray(o[1]) ? o[1] : []) {
+    if (!Array.isArray(a) || typeof a[1] !== "string") continue;
+    const analysis = { lemma: a[1], morph: String(a[0]) };
+    // Dicta repeats identical readings; keep one of each
+    const key = `${analysis.morph}\u0000${analysis.lemma}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    analyses.push(analysis);
+  }
+  return { vocalized: o[0], analyses };
+}
+
+function normalize(raw: RawWord[], input: string, morphology: boolean): NakdanWord[] {
   const slices = alignToInput(input, raw.map((r) => r.word));
-  const words: NakdanWord[] = raw.map((r, i) => {
+  return raw.map((r, i) => {
     const word = slices?.[i] ?? r.word;
     const isSeparator = r.sep === true;
-    const options = isSeparator || !Array.isArray(r.options)
+    const parsed = isSeparator || !Array.isArray(r.options)
       ? []
-      : r.options.filter((o): o is string => typeof o === "string").map((o) => o.replace(PREFIX_MARK_RE, ""));
+      : r.options.map(parseOption).filter((o): o is NonNullable<typeof o> => o !== null);
+    const options = parsed.map((o) => o.vocalized.replace(PREFIX_MARK_RE, ""));
     const top = options[0];
     const vocalized = isSeparator ? word : top === undefined ? word : slices ? restoreQuotes(top, word) : top;
     return {
@@ -146,9 +207,46 @@ function normalize(raw: RawWord[], input: string): NakdanResult {
       isSeparator,
       options,
       confident: r.fconfident === true,
+      analyses: morphology ? parsed.map((o) => o.analyses) : [],
     };
   });
-  return { text: words.map((w) => w.vocalized).join(""), words };
+}
+
+const BREAKS: readonly { re: RegExp; anywhere: boolean }[] = [
+  { re: /\n+/g, anywhere: false }, // line breaks
+  { re: /[.!?:;׃]["'׳״”’)\]]*\s+/g, anywhere: false }, // sentence ends
+  { re: /\s+/g, anywhere: true }, // any whitespace
+];
+
+/**
+ * Cut text into pieces of at most `size` UTF-16 units that join back to the
+ * text. Prefers a line break, then a sentence end, in the second half of the
+ * window; then any whitespace; and only cuts mid-word when a single unbroken
+ * run is longer than `size` (never inside a surrogate pair or before a mark).
+ */
+function splitChunks(text: string, size: number): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (text.length - start > size) {
+    const window = text.slice(start, start + size);
+    let cut = 0;
+    for (const { re, anywhere } of BREAKS) {
+      for (const m of window.matchAll(re)) {
+        const end = m.index + m[0].length;
+        if (anywhere || end >= size / 2) cut = end;
+      }
+      if (cut) break;
+    }
+    if (!cut) {
+      cut = size;
+      while (cut > 1 && /^[\p{M}\p{Cf}\uDC00-\uDFFF]/u.test(text.charAt(start + cut))) cut--;
+      if (cut <= 1) cut = size;
+    }
+    chunks.push(text.slice(start, start + cut));
+    start += cut;
+  }
+  if (start < text.length) chunks.push(text.slice(start));
+  return chunks;
 }
 
 function isRawWord(x: unknown): x is RawWord {
@@ -167,7 +265,8 @@ const HEBREW_RE = /[֐-׿]/;
  * ```
  *
  * The pointed text keeps your input's own spacing and punctuation (Dicta
- * itself straightens quotes and drops some invisible characters).
+ * itself straightens quotes and drops some invisible characters). Text longer
+ * than `chunkSize` is sent in several requests, one after another.
  *
  * @throws {NakdanError} on empty/non-Hebrew input, an unknown genre, network
  *   failure, HTTP errors, timeout, abort, or an unexpected response shape.
@@ -186,6 +285,21 @@ export async function nakdan(text: string, opts: NakdanOptions = {}): Promise<Na
   }
   const timeoutMs = opts.timeoutMs ?? 30_000;
   if (!(timeoutMs > 0)) throw new NakdanError(`timeoutMs must be a positive number, got ${timeoutMs}`);
+  const chunkSize = opts.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  if (!(chunkSize >= 1)) throw new NakdanError(`chunkSize must be a number of at least 1, got ${chunkSize}`);
+  const morphology = opts.morphology === true;
+
+  const words: NakdanWord[] = [];
+  for (const chunk of splitChunks(text, Math.floor(chunkSize))) {
+    // A piece with no Hebrew in it has nothing to point: keep it as one separator.
+    const raw = HEBREW_RE.test(chunk) ? await request(chunk, genre, timeoutMs, opts) : [{ word: chunk, sep: true }];
+    for (const w of normalize(raw, chunk, morphology)) words.push(w);
+  }
+  return { text: words.map((w) => w.vocalized).join(""), words };
+}
+
+/** One round trip to Dicta: POST the text, return the validated raw word array. */
+async function request(text: string, genre: Genre, timeoutMs: number, opts: NakdanOptions): Promise<RawWord[]> {
   const doFetch = opts.fetch ?? globalThis.fetch;
   const endpoint = opts.endpoint ?? DEFAULT_ENDPOINT;
 
@@ -208,7 +322,13 @@ export async function nakdan(text: string, opts: NakdanOptions = {}): Promise<Na
       res = await doFetch(endpoint, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({ task: "nakdan", genre, data: text, addmorph: false, keepqq: false }),
+        body: JSON.stringify({
+          task: "nakdan",
+          genre,
+          data: text,
+          addmorph: opts.morphology === true,
+          keepqq: opts.keepQamatzQatan === true,
+        }),
         signal: controller.signal,
       });
     } catch (err) {
@@ -236,7 +356,7 @@ export async function nakdan(text: string, opts: NakdanOptions = {}): Promise<Na
   if (!Array.isArray(raw) || !raw.every(isRawWord)) {
     throw new NakdanError("Unexpected Nakdan response shape (expected an array of words)");
   }
-  return normalize(raw, text);
+  return raw;
 }
 
 /** Dicta's error message from a failed response, if it sent one (e.g. HTTP 400 on bad input). */
